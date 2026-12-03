@@ -12,7 +12,8 @@ use std::num::NonZeroU32;
 use glutin::context::PossiblyCurrentContext;
 use glutin::prelude::*; // GlSurface: swap_buffers / buffer_age / resize
 use glutin::surface::Rect as GlRect; // EGL damage rect (bottom-left origin)
-use glutin::surface::{Surface, WindowSurface};
+use glutin::surface::{Surface, SwapInterval, WindowSurface};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::backend::Backend;
@@ -32,6 +33,14 @@ pub struct GlBackend {
     sync_clear_ms: f64,
     sync_draw_ms: f64,
     sync_ticks: [(u64, u64); 4], // (llvmpipe, main) tick deltas: clear, draw, swap, finish
+    // Wayland window: swaps never wait for a frame callback, and each present
+    // first asks winit for one (`pre_present_notify`). See `GlBackend::new`.
+    wayland: bool,
+}
+
+/// Is this a native Wayland window (not X11/XWayland)?
+fn is_wayland_window(window: &dyn Window) -> bool {
+    matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
 }
 
 /// `RT_FRAME_SYNC` helper: CPU ticks (utime+stime) consumed so far by this process's
@@ -86,12 +95,34 @@ impl GlBackend {
         renderer: Renderer,
         surface: Surface<WindowSurface>,
         context: PossiblyCurrentContext,
-        #[cfg_attr(not(feature = "x11"), allow(unused_variables))] window: &dyn Window,
+        window: &dyn Window,
     ) -> Self {
+        // On Wayland, never let a swap block on the compositor. EGL's default swap
+        // interval is 1, under which Mesa's eglSwapBuffers sits in
+        // wl_display_dispatch_queue until the compositor sends this surface a frame
+        // callback — and a compositor sends none to a window it isn't showing
+        // (fully covered, minimized, on another workspace). rt draws every window
+        // on ONE thread, so that one swap froze every window of the process, the
+        // pings went unanswered and GNOME put up "rt is Not Responding" (seen
+        // 2026-11-17 after tearing tabs out into windows that Chrome then
+        // covered; gdb: App::redraw -> present_inner -> libEGL_mesa ->
+        // wl_display_dispatch_queue -> ppoll). With DontWait the swap returns at
+        // once; pacing comes from winit instead: `present` calls
+        // `pre_present_notify`, so winit holds a hidden window's next
+        // RedrawRequested until its frame callback arrives, and it repaints the
+        // moment it is shown again. `new` runs with this context current on this
+        // surface (see `build_active`), which is what eglSwapInterval applies to.
+        let wayland = is_wayland_window(window);
+        if wayland {
+            if let Err(e) = surface.set_swap_interval(&context, SwapInterval::DontWait) {
+                log::warn!("could not disable swap throttling ({e}); a hidden window may stall rendering");
+            }
+        }
         GlBackend {
             renderer,
             surface,
             context,
+            wayland,
             sync: std::env::var_os("RT_FRAME_SYNC").is_some(),
             sync_clear_ms: 0.0,
             sync_draw_ms: 0.0,
@@ -287,6 +318,9 @@ impl Backend for GlBackend {
     }
 
     fn present(&mut self, window: &dyn Window, damage: Option<(PxRect, &[PxRect])>) -> bool {
+        if self.wayland {
+            window.pre_present_notify(); // frame-callback pacing; see `GlBackend::new`
+        }
         let t0 = self.sync.then(|| (std::time::Instant::now(), proc_ticks()));
         let r = self.present_inner(window, damage);
         if let Some((t0, k0)) = t0 {
